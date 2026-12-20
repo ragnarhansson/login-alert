@@ -1,0 +1,16 @@
+[Unit]
+Description=Pushover alerts for SSH logins
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/login-alert
+# Put PUSHOVER_TOKEN=... and PUSHOVER_USER=... in this file (chmod 600)
+EnvironmentFile=/etc/login-alert.env
+DynamicUser=yes
+SupplementaryGroups=adm
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
