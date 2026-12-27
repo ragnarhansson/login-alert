@@ -1,33 +1,32 @@
-//! login-alert: watches the auth log for successful SSH logins and sends a
-//! Pushover notification for each one.
+//! login-alert: follows the systemd journal for ssh.service and sends a
+//! Pushover notification for each successful SSH login.
 //!
 //! Configuration (environment variables):
 //!   PUSHOVER_TOKEN  - Pushover application API token (required)
 //!   PUSHOVER_USER   - Pushover user/group key (required)
-//!   AUTH_LOG        - log file to watch (default: /var/log/auth.log)
-//!   POLL_INTERVAL   - seconds between checks (default: 1)
+//!
+//! The user running this must be able to read the system journal (root, or a
+//! member of the `adm` or `systemd-journal` group).
 
 use regex::Regex;
 use std::env;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
-use std::process::exit;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio, exit};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Matches e.g. `sshd[123]: Accepted publickey for alice from 10.0.0.5 port 5022 ssh2`
 /// (newer OpenSSH logs as `sshd-session[123]`).
 const LOGIN_PATTERN: &str =
     r"sshd(?:-session)?\[\d+\]: Accepted (?P<method>\S+) for (?P<user>\S+) from (?P<ip>\S+) port (?P<port>\d+)";
 
+const SSH_UNIT: &str = "ssh.service";
+
 const PUSHOVER_URL: &str = "https://api.pushover.net/1/messages.json";
 
 struct Config {
     token: String,
     user: String,
-    log_path: String,
-    poll: Duration,
 }
 
 struct Login {
@@ -47,13 +46,6 @@ fn load_config() -> Config {
     Config {
         token: required("PUSHOVER_TOKEN"),
         user: required("PUSHOVER_USER"),
-        log_path: env::var("AUTH_LOG").unwrap_or_else(|_| "/var/log/auth.log".into()),
-        poll: Duration::from_secs(
-            env::var("POLL_INTERVAL")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1),
-        ),
     }
 }
 
@@ -101,87 +93,40 @@ fn send_pushover(cfg: &Config, title: &str, message: &str) -> Result<(), String>
     Err(last_err)
 }
 
-/// Follows a log file like `tail -F`: starts at the end, and reopens the
-/// file from the beginning when it is rotated (inode change) or truncated.
-struct Follower {
-    path: String,
-    reader: Option<BufReader<File>>,
-    inode: u64,
-    pos: u64,
+/// Runs `journalctl -u ssh.service -f` and calls `on_line` for each new line.
+/// Shows entries from `since` (Unix seconds) onwards, or only new entries if
+/// `None`. Returns when journalctl exits.
+fn follow_journal(since: Option<u64>, mut on_line: impl FnMut(&str)) -> std::io::Result<()> {
+    let mut cmd = Command::new("journalctl");
+    cmd.args(["-u", SSH_UNIT, "-f", "-o", "short-iso", "--no-pager"]);
+    match since {
+        Some(t) => cmd.args(["-n", "all", &format!("--since=@{t}")]),
+        None => cmd.args(["-n", "0"]),
+    };
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let mut result = Ok(());
+    for line in BufReader::new(stdout).split(b'\n') {
+        match line {
+            Ok(bytes) => on_line(&String::from_utf8_lossy(&bytes)),
+            Err(e) => {
+                result = Err(e);
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    let status = child.wait()?;
+    result?;
+    eprintln!("warning: journalctl exited ({status})");
+    Ok(())
 }
 
-impl Follower {
-    fn new(path: &str) -> Self {
-        let mut f = Follower { path: path.into(), reader: None, inode: 0, pos: 0 };
-        if let Err(e) = f.open(true) {
-            eprintln!("warning: cannot open {path}: {e} (will keep retrying)");
-        }
-        f
-    }
-
-    fn open(&mut self, seek_end: bool) -> std::io::Result<()> {
-        let mut file = File::open(&self.path)?;
-        self.inode = file.metadata()?.ino();
-        self.pos = if seek_end { file.seek(SeekFrom::End(0))? } else { 0 };
-        self.reader = Some(BufReader::new(file));
-        Ok(())
-    }
-
-    /// Returns all complete new lines since the last call.
-    fn read_new_lines(&mut self) -> Vec<String> {
-        let mut lines = Vec::new();
-
-        if self.reader.is_none() {
-            // File was missing; when it appears, read it from the start.
-            if self.open(false).is_err() {
-                return lines;
-            }
-        }
-
-        self.drain(&mut lines);
-
-        // Detect rotation or truncation.
-        match std::fs::metadata(&self.path) {
-            Ok(meta) if meta.ino() != self.inode => {
-                // Rotated: we already drained the old file; switch to the new one.
-                if self.open(false).is_ok() {
-                    self.drain(&mut lines);
-                }
-            }
-            Ok(meta) if meta.len() < self.pos => {
-                // Truncated in place.
-                if self.open(false).is_ok() {
-                    self.drain(&mut lines);
-                }
-            }
-            Ok(_) => {}
-            Err(_) => {} // Temporarily missing during rotation; keep the old handle.
-        }
-        lines
-    }
-
-    fn drain(&mut self, out: &mut Vec<String>) {
-        let Some(reader) = self.reader.as_mut() else { return };
-        loop {
-            let mut buf = String::new();
-            match reader.read_line(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if !buf.ends_with('\n') {
-                        // Partial line still being written: rewind and wait.
-                        let _ = reader.seek_relative(-(n as i64));
-                        break;
-                    }
-                    self.pos += n as u64;
-                    out.push(buf.trim_end().to_string());
-                }
-                Err(e) => {
-                    eprintln!("warning: read error: {e}");
-                    break;
-                }
-            }
-        }
-    }
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn main() {
@@ -189,12 +134,12 @@ fn main() {
     let re = Regex::new(LOGIN_PATTERN).expect("valid regex");
     let host = hostname();
 
-    eprintln!("login-alert: watching {} for SSH logins", cfg.log_path);
-    let mut follower = Follower::new(&cfg.log_path);
+    eprintln!("login-alert: watching the {SSH_UNIT} journal for SSH logins");
 
+    let mut since = None;
     loop {
-        for line in follower.read_new_lines() {
-            if let Some(login) = parse_login(&re, &line) {
+        let result = follow_journal(since, |line| {
+            if let Some(login) = parse_login(&re, line) {
                 let title = format!("SSH login on {host}");
                 let message = format!(
                     "User '{}' logged in from {} (port {}) using {}",
@@ -205,8 +150,13 @@ fn main() {
                     eprintln!("error: failed to send Pushover notification: {e}");
                 }
             }
+        });
+        if let Err(e) = result {
+            eprintln!("error: cannot follow journal: {e}");
         }
-        sleep(cfg.poll);
+        // Restart journalctl, picking up anything logged during the pause.
+        since = Some(unix_now());
+        sleep(Duration::from_secs(5));
     }
 }
 
